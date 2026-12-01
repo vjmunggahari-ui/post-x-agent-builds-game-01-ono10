@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>FOX FLIP v2 — one prompt, one button, one fox</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html, body { width:100%; height:100%; background:#1a0b33; overflow:hidden; }
+  body { font-family:"Trebuchet MS", Verdana, sans-serif; user-select:none; -webkit-user-select:none; }
+  #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; background:#1a0b33; }
+  canvas { display:block; background:#1a0b33; touch-action:none; cursor:pointer; }
+  #hint { position:fixed; left:50%; bottom:12px; transform:translateX(-50%); color:rgba(255,255,255,.55);
+          font-size:13px; letter-spacing:.14em; text-transform:uppercase; pointer-events:none; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"></canvas></div>
+<div id="hint">SPACE / TAP — FLIP GRAVITY</div>
+<script>
+'use strict';
+/* FOX FLIP v2 — a one-button gravity-flip runner, built from one prompt:
+   "a fox jumps between ceiling and floor to dodge spikes and collect stars.
+   Tap or press Space to flip gravity. Stars score points, spikes end the run."
+   Single file, vanilla JS + canvas, no assets, no network. */
+
+/* ---------- tuning ---------- */
+const VW = 1280, VH = 720;
+const FLOOR = 600, CEIL = 120;          // y of the floor line / ceiling line
+const FOX_X = 280, FOX_W = 70, FOX_H = 46;
+const GRAV = 2400;                      // px/s^2
+const V0 = 300, VMAX = 560, VACC = 8;   // speed: start, max, gain per second
+const STAR_PTS = 10;
+const FONT = '"Trebuchet MS", Verdana, sans-serif';
+
+const PAL = {
+  sky0:'#1a0b33', sky1:'#33165e', sky2:'#57247a',
+  dirt:'#2a1840', edgeFloor:'#4ade80', edgeCeil:'#8b7cff',
+  fox:'#ff9f1c', foxDark:'#c25e00', cream:'#fff3d6', ear:'#6b3405',
+  spike:'#e8edf5', spikeShade:'#9aa3b5', tip:'#ff5d5d',
+  star:'#ffd23f', gold:'rgba(255,210,63,.35)',
+  white:'#ffffff', amber:'#ffd23f', red:'#ff5d5d'
+};
+
+/* ---------- helpers ---------- */
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const TAU = Math.PI * 2;
+function rng(seed) { let a = seed >>> 0; return function () { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+function hit(ax, ay, aw, ah, bx, by, bw, bh) { return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by; }
+
+/* ---------- sound (tiny synth, lazy init) ---------- */
+const Snd = {
+  ac: null, muted: false,
+  ensure() {
+    if (this.ac) return;
+    try { const AC = window.AudioContext || window.webkitAudioContext; this.ac = new AC(); } catch (e) { /* no audio */ }
+  },
+  resume() { if (this.ac && this.ac.state === 'suspended') this.ac.resume(); },
+  beep(f0, f1, dur, type, vol, delay) {
+    if (!this.ac || this.muted) return;
+    const t = this.ac.currentTime + (delay || 0);
+    const o = this.ac.createOscillator(), g = this.ac.createGain();
+    o.type = type || 'square';
+    o.frequency.setValueAtTime(f0, t);
+    if (f1 && f1 !== f0) o.frequency.exponentialRampToValueAtTime(Math.max(1, f1), t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol || 0.2, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(this.ac.destination);
+    o.start(t); o.stop(t + dur + 0.05);
+  },
+  flip() { this.beep(300, 620, 0.09, 'square', 0.15); },
+  coin() { this.beep(880, 880, 0.07, 'sine', 0.2); this.beep(1318, 1318, 0.12, 'sine', 0.16, 0.06); },
+  boom() { this.beep(200, 50, 0.3, 'sawtooth', 0.25); },
+  tap() { this.beep(660, 660, 0.05, 'sine', 0.14); }
+};
+
+/* ---------- game state ---------- */
+const G = {
+  mode: 'title',        // title | play | dead
+  score: 0, stars: 0, best: 0, dist: 0, time: 0, deadFor: 0,
+  runs: 0, seed: 7, frame: 0, last: 0,
+  speed: V0, spawnAt: 1000,
+  spikes: [], coins: [], puffs: [], pops: [], hills: [], dust: [],
+  shake: 0, flash: 0, freeze: 0
+};
+const fox = { y: 0, vy: 0, dir: 1, rot: 0, step: 0, squash: 0, grounded: true, gone: false, goneFor: 0 };
+const bot = { on: false, skill: 0.95, react: 0.28, clock: 0, cool: 0, dieAt: 0, seen: new Map(), skip: new Set() };
+
+function freshWorld(seed) {
+  const r = rng(seed);
+  G.speed = V0; G.dist = 0; G.spawnAt = 1000;
+  G.spikes = []; G.coins = []; G.puffs = []; G.pops = [];
+  G.shake = 0; G.flash = 0; G.freeze = 0;
+  G.hills = [];
+  for (let i = 0; i < 8; i++) G.hills.push({ x: i * 200, w: 160 + r() * 180, h: 30 + r() * 80 });
+  G.dust = [];
+  for (let i = 0; i < 80; i++) G.dust.push({ x: r() * VW, y: 20 + r() * 520, r: 0.6 + r() * 1.8, tw: r() * TAU });
+  return r;
+}
+let R = freshWorld(7);
+
+function resetFox() {
+  fox.dir = 1; fox.vy = 0; fox.rot = 0; fox.step = 0; fox.squash = 0;
+  fox.grounded = true; fox.gone = false; fox.goneFor = 0;
+  fox.y = FLOOR - FOX_H / 2;
+}
+function startRun() {
+  R = freshWorld(G.seed + G.runs * 131);
+  resetFox();
+  G.score = 0; G.stars = 0; G.dist = 0; G.time = 0; G.deadFor = 0;
+  G.mode = 'play';
+  Snd.ensure(); Snd.resume(); Snd.tap();
+}
+function endRun() {
+  G.mode = 'dead'; G.deadFor = 0;
+  fox.gone = true; fox.goneFor = 0;
+  G.shake = 1; G.freeze = 0.09; G.flash = 0.7;
+  Snd.boom();
+  burst(fox.x, fox.y, '#ff9f1c', 24, 300);
+  burst(fox.x, fox.y, '#fff3d6', 12, 200);
+  if (G.score > G.best) {
+    G.best = G.score;
+    try { localStorage.setItem('foxflip-v2-best', String(G.best)); } catch (e) {}
+  }
+}
+function burst(x, y, color, n, spd) {
+  for (let i = 0; i < n; i++) {
+    if (G.puffs.length > 300) return;
+    const a = Math.random() * TAU, s = spd * (0.4 + Math.random() * 0.8);
+    G.puffs.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 60, life: 0.5 + Math.random() * 0.4, t: 0, color, r: 2 + Math.random() * 3.5 });
+  }
+}
+function flip() {
+  if (fox.gone) return;
+  fox.dir *= -1;
+  fox.vy = -fox.dir * 120;
+  fox.grounded = false;
+  Snd.flip();
+  burst(FOX_X, fox.y, '#ffffff', 6, 120);
+}
+
+/* ---------- spawning ---------- */
+function spawnPack(x) {
+  const roll = R();
+  const gap = 430 + R() * 250;
+  G.spawnAt = x + gap;
+  if (roll < 0.40) {                       // floor spikes
+    const n = R() < 0.3 ? 2 : 1;
+    for (let i = 0; i < n; i++) G.spikes.push({ x: x + i * 56, w: 44, h: 44 + R() * 26, side: 'floor' });
+  } else if (roll < 0.80) {                // ceiling spikes
+    const n = R() < 0.3 ? 2 : 1;
+    for (let i = 0; i < n; i++) G.spikes.push({ x: x + i * 56, w: 44, h: 44 + R() * 26, side: 'ceil' });
+  } else {                                  // spike + star trail on the safe side
+    const side = R() < 0.5 ? 'floor' : 'ceil';
+    G.spikes.push({ x, w: 46, h: 50 + R() * 20, side });
+    const sy = side === 'floor' ? CEIL + 35 : FLOOR - 30;
+    for (let i = 0; i < 3; i++) G.coins.push({ x: x - 12 + i * 56, y: sy + (R() - 0.5) * 16, got: false, ph: R() * TAU });
+    for (let i = 0; i < 2; i++) G.coins.push({ x: x - 160 + i * 52, y: sy, got: false, ph: R() * TAU });
+  }
+  if (roll >= 0.40 && roll < 0.80 && R() < 0.55) {   // bonus star line on a running surface
+    const sy = R() < 0.5 ? FLOOR - 30 : CEIL + 35;
+    for (let i = 0; i < 3; i++) G.coins.push({ x: x + 20 + i * 56, y: sy, got: false, ph: R() * TAU });
+  }
+}
+
+/* ---------- bot (autoplay for capture) ---------- */
+function botThink(dt) {
+  bot.clock += dt; bot.cool -= dt;
+  if (bot.dieAt && bot.clock >= bot.dieAt && G.runs === 0) return;  // first run: stop playing, die on a spike
+  if (fox.gone) return;
+  const fx = FOX_X - FOX_W / 2 + 8, fw = FOX_W - 16, fy = fox.y - FOX_H / 2 + 4, fh = FOX_H - 8;
+  const mineDown = fox.dir === 1;
+  let threat = null;
+  for (const s of G.spikes) {
+    if (s.x + s.w < fx - 10 || s.x > fx + 340) continue;
+    if ((s.side === 'floor') === mineDown && (!threat || s.x < threat.x)) threat = s;
+  }
+  if (threat) {
+    if (bot.skip.has(threat)) return;
+    if (!bot.seen.has(threat)) {
+      bot.seen.set(threat, bot.clock);
+      if (Math.random() > bot.skill) { bot.skip.add(threat); return; }
+    }
+    if (bot.clock - bot.seen.get(threat) < bot.react) return;
+    const landDown = !mineDown;
+    for (const s of G.spikes) {
+      if ((s.side === 'floor') !== landDown) continue;
+      if (s.x < threat.x + threat.w + 30 && s.x + s.w > threat.x - 30) return;  // landing blocked
+    }
+    if (threat.x - (fx + fw) < 230 && bot.cool <= 0) { flip(); bot.cool = 0.25; }
+    return;
+  }
+  if (bot.cool > 0) return;
+  let best = null;   // chase a star line on the other surface
+  for (const c of G.coins) {
+    if (c.got || c.x < fx + 40 || c.x > fx + 320) continue;
+    if ((c.y > 400) === mineDown) continue;
+    if (!best || c.x < best.x) best = c;
+  }
+  if (!best) return;
+  for (const s of G.spikes) if (s.x > fx - 10 && s.x < fx + 460) return;
+  const landDown = !mineDown;
+  for (const s of G.spikes) {
+    if ((s.side === 'floor') !== landDown) continue;
+    if (s.x < best.x + 40 && s.x + s.w > best.x - 60) return;
+  }
+  flip(); bot.cool = 0.25;
+}
+
+/* ---------- update ---------- */
+function tick(dt) {
+  G.shake = Math.max(0, G.shake - dt * 2.2);
+  G.flash = Math.max(0, G.flash - dt * 3);
+  if (G.freeze > 0) { G.freeze -= dt; return; }
+  G.speed = Math.min(VMAX, G.speed + VACC * dt);
+  G.dist += G.speed * dt;
+  const dx = G.speed * dt;
+  G.spawnAt -= dx;
+  for (const h of G.hills) { h.x -= dx * 0.25; if (h.x + h.w < -20) { h.x = VW + 20; h.w = 160 + R() * 180; h.h = 30 + R() * 80; } }
+  for (const d of G.dust) { d.x -= dx * 0.08; if (d.x < -5) { d.x = VW + 5; d.y = 20 + R() * 520; } d.tw += dt * 3; }
+  while (G.spawnAt < VW + 200) spawnPack(G.spawnAt);
+  for (const s of G.spikes) s.x -= dx;
+  for (const c of G.coins) { c.x -= dx; c.ph += dt * 5; }
+  G.spikes = G.spikes.filter(s => s.x + s.w > -60);
+  G.coins = G.coins.filter(c => c.x > -40 && !c.got);
+  for (const p of G.puffs) { p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 900 * dt; }
+  G.puffs = G.puffs.filter(p => p.t < p.life);
+  for (const p of G.pops) { p.t += dt; p.y -= 42 * dt; }
+  G.pops = G.pops.filter(p => p.t < p.life);
+}
+function foxTick(dt) {
+  if (fox.gone) { fox.goneFor += dt; return; }
+  fox.step += dt * (G.speed / 60);
+  fox.squash = Math.max(0, fox.squash - dt * 4);
+  const top = CEIL + FOX_H / 2, bot = FLOOR - FOX_H / 2;
+  fox.vy += GRAV * fox.dir * dt;
+  fox.y += fox.vy * dt;
+  const want = fox.dir === 1 ? 0 : Math.PI;
+  let d = want - fox.rot;
+  while (d > Math.PI) d -= TAU;
+  while (d < -Math.PI) d += TAU;
+  fox.rot += d * Math.min(1, dt * 14);
+  if (fox.dir === 1 && fox.y >= bot) {
+    fox.y = bot;
+    if (!fox.grounded) { fox.grounded = true; fox.squash = 1; burst(FOX_X, bot + 14, '#4ade80', 5, 100); }
+    fox.vy = 0;
+  }
+  if (fox.dir === -1 && fox.y <= top) {
+    fox.y = top;
+    if (!fox.grounded) { fox.grounded = true; fox.squash = 1; burst(FOX_X, top - 14, '#8b7cff', 5, 100); }
+    fox.vy = 0;
+  }
+}
+
+/* ---------- input ---------- */
+let flipQueued = false;
+function press() {
+  Snd.ensure(); Snd.resume();
+  flipQueued = true;
+}
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') { e.preventDefault(); press(); }
+  if (e.code === 'KeyM') Snd.muted = !Snd.muted;
+});
+const cv = document.getElementById('cv');
+cv.addEventListener('pointerdown', (e) => { e.preventDefault(); press(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && G.mode === 'play') G.mode = 'title'; });
+
+/* ---------- draw ---------- */
+const ctx = cv.getContext('2d');
+function fit() {
+  const s = Math.min(window.innerWidth / VW, window.innerHeight / VH);
+  cv.style.width = Math.floor(VW * s) + 'px';
+  cv.style.height = Math.floor(VH * s) + 'px';
+}
+window.addEventListener('resize', fit);
+function txt(str, x, y, size, color, weight) {
+  ctx.font = (weight || 'bold') + ' ' + size + 'px ' + FONT;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = color || '#fff';
+  ctx.fillText(str, x, y);
+}
+function drawSky(t) {
+  const g = ctx.createLinearGradient(0, 0, 0, VH);
+  g.addColorStop(0, PAL.sky0); g.addColorStop(0.55, PAL.sky1); g.addColorStop(1, PAL.sky2);
+  ctx.fillStyle = g; ctx.fillRect(0, 0, VW, VH);
+  ctx.save(); ctx.globalAlpha = 0.9;
+  ctx.fillStyle = '#fff8e0'; ctx.beginPath(); ctx.arc(1080, 130, 44, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#f3e3b3'; ctx.beginPath(); ctx.arc(1066, 122, 9, 0, TAU); ctx.arc(1092, 140, 6, 0, TAU); ctx.fill();
+  ctx.restore();
+  for (const d of G.dust) {
+    ctx.globalAlpha = 0.25 + 0.55 * Math.abs(Math.sin(d.tw));
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(d.x, d.y, d.r, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  for (const h of G.hills) {
+    ctx.fillStyle = 'rgba(20,8,44,0.85)';
+    ctx.beginPath(); ctx.moveTo(h.x, FLOOR);
+    ctx.quadraticCurveTo(h.x + h.w / 2, FLOOR - h.h, h.x + h.w, FLOOR);
+    ctx.closePath(); ctx.fill();
+  }
+}
+function drawGround() {
+  ctx.fillStyle = PAL.dirt; ctx.fillRect(0, 0, VW, CEIL);
+  ctx.fillStyle = PAL.edgeCeil; ctx.fillRect(0, CEIL - 6, VW, 6);
+  ctx.fillStyle = PAL.dirt; ctx.fillRect(0, FLOOR, VW, VH - FLOOR);
+  ctx.fillStyle = PAL.edgeFloor; ctx.fillRect(0, FLOOR, VW, 6);
+  ctx.fillStyle = 'rgba(255,255,255,0.07)';
+  const off = G.dist % 90;
+  for (let x = -off; x < VW; x += 90) { ctx.fillRect(x, FLOOR + 34, 44, 4); ctx.fillRect(x + 40, 26, 44, 4); }
+}
+function drawSpike(s) {
+  const x = s.x, w = s.w, h = s.h;
+  if (s.side === 'floor') {
+    ctx.fillStyle = PAL.spikeShade;
+    ctx.beginPath(); ctx.moveTo(x, FLOOR); ctx.lineTo(x + w / 2, FLOOR - h); ctx.lineTo(x + w, FLOOR); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = PAL.spike;
+    ctx.beginPath(); ctx.moveTo(x + 5, FLOOR); ctx.lineTo(x + w / 2, FLOOR - h + 6); ctx.lineTo(x + w - 5, FLOOR); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = PAL.tip;
+    ctx.beginPath(); ctx.moveTo(x + w / 2 - 4, FLOOR - h + 8); ctx.lineTo(x + w / 2, FLOOR - h); ctx.lineTo(x + w / 2 + 4, FLOOR - h + 8); ctx.closePath(); ctx.fill();
+  } else {
+    ctx.fillStyle = PAL.spikeShade;
+    ctx.beginPath(); ctx.moveTo(x, CEIL); ctx.lineTo(x + w / 2, CEIL + h); ctx.lineTo(x + w, CEIL); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = PAL.spike;
+    ctx.beginPath(); ctx.moveTo(x + 5, CEIL); ctx.lineTo(x + w / 2, CEIL + h - 6); ctx.lineTo(x + w - 5, CEIL); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = PAL.tip;
+    ctx.beginPath(); ctx.moveTo(x + w / 2 - 4, CEIL + h - 8); ctx.lineTo(x + w / 2, CEIL + h); ctx.lineTo(x + w / 2 + 4, CEIL + h - 8); ctx.closePath(); ctx.fill();
+  }
+}
+function drawCoin(c) {
+  const r = 13 * (1 + 0.14 * Math.sin(c.ph));
+  ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(Math.sin(c.ph * 0.5) * 0.3);
+  ctx.globalAlpha = 0.9; ctx.fillStyle = PAL.gold;
+  ctx.beginPath(); ctx.arc(0, 0, r * 1.9, 0, TAU); ctx.fill();
+  ctx.globalAlpha = 1; ctx.fillStyle = PAL.star;
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const ang = i * Math.PI / 5 - Math.PI / 2, rr = i % 2 === 0 ? r : r * 0.45;
+    ctx[i === 0 ? 'moveTo' : 'lineTo'](Math.cos(ang) * rr, Math.sin(ang) * rr);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#fff8d0'; ctx.beginPath(); ctx.arc(-3, -3, 3.4, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+function drawFox() {
+  const sq = 1 + fox.squash * 0.18, sqY = 1 - fox.squash * 0.14;
+  ctx.save();
+  ctx.translate(FOX_X, fox.y);
+  ctx.rotate(fox.rot);
+  ctx.scale(sq, sqY);
+  if (fox.gone) { ctx.globalAlpha = Math.max(0.25, 1 - fox.goneFor * 1.4); ctx.rotate(fox.goneFor * 2.2); }
+  const leg = Math.sin(fox.step * 2.4) * 7;
+  // tail
+  ctx.fillStyle = PAL.foxDark;
+  ctx.beginPath(); ctx.moveTo(-22, -4); ctx.quadraticCurveTo(-46, -14 + leg * 0.3, -52, 2); ctx.quadraticCurveTo(-40, 12, -20, 8); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = PAL.cream;
+  ctx.beginPath(); ctx.moveTo(-44, -6 + leg * 0.2); ctx.quadraticCurveTo(-54, -2, -50, 6); ctx.quadraticCurveTo(-44, 8, -40, 2); ctx.closePath(); ctx.fill();
+  // legs
+  ctx.fillStyle = PAL.foxDark;
+  ctx.fillRect(-18 + leg * 0.4, 8, 7, 12); ctx.fillRect(8 - leg * 0.4, 8, 7, 12);
+  // body + chest
+  ctx.fillStyle = PAL.fox;
+  ctx.beginPath(); ctx.ellipse(0, 0, 32, 19, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = PAL.cream;
+  ctx.beginPath(); ctx.ellipse(12, 8, 15, 10, 0, 0, TAU); ctx.fill();
+  // head + ears
+  ctx.fillStyle = PAL.fox;
+  ctx.beginPath(); ctx.arc(24, -8, 15, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(14, -18); ctx.lineTo(12, -32); ctx.lineTo(22, -22); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(28, -20); ctx.lineTo(32, -34); ctx.lineTo(38, -20); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = PAL.ear;
+  ctx.beginPath(); ctx.moveTo(15, -22); ctx.lineTo(13.5, -29); ctx.lineTo(19, -23); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(30, -23); ctx.lineTo(32, -30); ctx.lineTo(36, -22); ctx.closePath(); ctx.fill();
+  // eye, nose, cheek
+  ctx.fillStyle = '#241207'; ctx.beginPath(); ctx.arc(29, -10, 2.6, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#241207'; ctx.beginPath(); ctx.arc(38, -4, 3, 0, TAU); ctx.fill();
+  ctx.fillStyle = PAL.cream; ctx.beginPath(); ctx.arc(30, -2, 5, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+function drawFx() {
+  for (const p of G.puffs) {
+    ctx.globalAlpha = Math.max(0, 1 - p.t / p.life);
+    ctx.fillStyle = p.color; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.font = 'bold 24px ' + FONT; ctx.textAlign = 'center';
+  for (const p of G.pops) {
+    ctx.globalAlpha = Math.max(0, 1 - p.t / p.life);
+    ctx.fillStyle = p.color; ctx.fillText(p.text, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+}
+function drawHud() {
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.5)'; ctx.shadowBlur = 8;
+  txt(String(G.score), VW / 2, 52, 52, '#fff');
+  ctx.restore();
+  txt('★ ' + G.stars + '    BEST ' + G.best, VW / 2, 92, 17, 'rgba(255,255,255,0.8)');
+  ctx.fillStyle = 'rgba(255,255,255,0.18)'; ctx.fillRect(VW / 2 - 110, 112, 220, 5);
+  ctx.fillStyle = PAL.amber;
+  ctx.fillRect(VW / 2 - 110, 112, 220 * clamp((G.speed - V0) / (VMAX - V0), 0, 1), 5);
+  if (G.mode === 'play' && G.time < 3) txt('SPACE / TAP — FLIP GRAVITY', VW / 2, 660, 20, 'rgba(255,255,255,0.65)');
+}
+function drawTitle(t) {
+  ctx.fillStyle = 'rgba(16,6,36,0.55)'; ctx.fillRect(0, 0, VW, VH);
+  const bob = Math.sin(t * 2) * 6;
+  txt('FOX FLIP', VW / 2, 250 + bob, 96, '#ff9f1c');
+  txt('ONE PROMPT. ONE BUTTON. ONE FOX.', VW / 2, 316 + bob, 26, '#fff');
+  txt('Flip gravity. Dodge spikes. Grab every star.', VW / 2, 352 + bob, 20, 'rgba(255,255,255,0.8)', 'normal');
+  ctx.globalAlpha = 0.7 + 0.3 * Math.sin(t * 4);
+  txt('PRESS SPACE OR TAP TO START', VW / 2, 450, 26, '#ffd23f');
+  ctx.globalAlpha = 1;
+  if (G.best > 0) txt('BEST  ' + G.best, VW / 2, 500, 18, 'rgba(255,255,255,0.6)');
+  txt('SPACE / TAP — flip   •   M — mute', VW / 2, 640, 15, 'rgba(255,255,255,0.4)', 'normal');
+}
+function drawDead() {
+  const p = clamp(G.deadFor * 2.2, 0, 1);
+  ctx.fillStyle = 'rgba(16,6,36,' + (0.55 * p) + ')'; ctx.fillRect(0, 0, VW, VH);
+  const y = 360 - (1 - p) * 60;
+  ctx.globalAlpha = p;
+  txt('SPIKED!', VW / 2, y - 110, 72, '#ff5d5d');
+  txt('SCORE  ' + G.score, VW / 2, y - 30, 40, '#fff');
+  txt('★ ' + G.stars + ' stars    •    ' + Math.floor(G.dist / 50) + ' m', VW / 2, y + 18, 22, 'rgba(255,255,255,0.8)', 'normal');
+  if (G.score >= G.best && G.score > 0) txt('NEW BEST!', VW / 2, y + 58, 24, '#ffd23f');
+  ctx.globalAlpha = p * (0.7 + 0.3 * Math.sin(G.deadFor * 5));
+  txt('SPACE / TAP — RUN AGAIN', VW / 2, y + 112, 24, '#ffd23f');
+  ctx.globalAlpha = 1;
+}
+
+/* ---------- main loop ---------- */
+function frame(ts) {
+  requestAnimationFrame(frame);
+  const dt = clamp((ts - (G.last || ts)) / 1000 || 0.016, 0, 0.033);
+  G.last = ts; G.frame++;
+  const t = ts / 1000;
+  if (flipQueued) {
+    flipQueued = false;
+    if (G.mode === 'title') startRun();
+    else if (G.mode === 'play') flip();
+    else if (G.mode === 'dead' && G.deadFor > 0.45) { G.runs++; startRun(); }
+  }
+  if (G.mode === 'play') {
+    G.time += dt;
+    if (bot.on) botThink(dt);
+    foxTick(dt);
+    tick(dt);
+    const bx = FOX_X - FOX_W / 2 + 8, by = fox.y - FOX_H / 2 + 4, bw = FOX_W - 16, bh = FOX_H - 8;
+    for (const s of G.spikes) {
+      const sy = s.side === 'floor' ? FLOOR - s.h : CEIL;
+      if (hit(bx, by, bw, bh, s.x + 6, sy, s.w - 12, s.h - 4)) { endRun(); break; }
+    }
+    if (G.mode === 'play') {
+      for (const c of G.coins) {
+        if (!c.got && hit(bx, by, bw, bh, c.x - 16, c.y - 16, 32, 32)) {
+          c.got = true; G.stars++; G.score += STAR_PTS;
+          Snd.coin(); burst(c.x, c.y, '#ffd23f', 10, 200);
+          G.pops.push({ x: c.x, y: c.y - 24, text: '+' + STAR_PTS, color: '#ffd23f', t: 0, life: 0.9 });
+        }
+      }
+      G.score = Math.max(G.score, Math.floor(G.dist / 50) + G.stars * STAR_PTS);
+    }
+    if (bot.on && G.mode === 'dead' && G.deadFor > 1.15) { G.runs++; startRun(); }
+  } else if (G.mode === 'dead') {
+    G.deadFor += dt; foxTick(dt); tick(dt);
+    if (bot.on && G.deadFor > 1.15) { G.runs++; startRun(); }
+  } else {
+    tick(dt * 0.4); foxTick(dt * 0.4);   // attract mode on the title screen
+  }
+  ctx.save();
+  if (G.shake > 0) {
+    const m = G.shake * G.shake * 10;
+    ctx.translate((Math.random() * 2 - 1) * m, (Math.random() * 2 - 1) * m);
+  }
+  drawSky(t);
+  drawGround();
+  for (const s of G.spikes) drawSpike(s);
+  for (const c of G.coins) drawCoin(c);
+  drawFox();
+  drawFx();
+  if (G.mode !== 'title') drawHud();
+  if (G.mode === 'title') drawTitle(t);
+  if (G.mode === 'dead') drawDead();
+  ctx.restore();
+  if (G.flash > 0) { ctx.fillStyle = 'rgba(255,80,80,' + (G.flash * 0.25) + ')'; ctx.fillRect(0, 0, VW, VH); }
+}
+
+/* ---------- boot ---------- */
+try { G.best = parseInt(localStorage.getItem('foxflip-v2-best') || '0', 10) || 0; } catch (e) { G.best = 0; }
+(function () {
+  const q = new URLSearchParams(location.search);
+  G.seed = parseInt(q.get('seed') || '7', 10) || 7;
+  bot.on = q.get('autoplay') === '1';
+  bot.skill = parseFloat(q.get('skill') || '0.95') || 0.95;
+  bot.react = parseFloat(q.get('react') || '0.28') || 0.28;
+  bot.dieAt = parseFloat(q.get('dieat') || '0') || 0;
+  R = freshWorld(G.seed);
+  resetFox();
+  fit();
+  if (bot.on) startRun();
+  window.__game = {
+    get state() { return G.mode === 'play' ? 'play' : G.mode === 'dead' ? 'dead' : 'title'; },
+    get score() { return G.score; },
+    get stars() { return G.stars; },
+    get dist() { return G.dist; },
+    get restarts() { return G.runs; },
+    get time() { return G.time; },
+    get deadFor() { return G.deadFor; }
+  };
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
